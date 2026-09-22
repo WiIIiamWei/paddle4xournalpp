@@ -1,8 +1,32 @@
 import sys
 import os
 import argparse
-import fitz  # PyMuPDF
+import pymupdf
 from rapidocr import RapidOCR, EngineType
+
+
+def read_pathfile(pathfile):
+    """Read an input/output path list, while accepting legacy direct-file usage."""
+    with open(pathfile, "rb") as f:
+        content = f.read()
+
+    # Older plugin versions passed the PDF itself as --pathfile.  A PDF is
+    # binary, so trying to decode it as UTF-8 produces a misleading traceback.
+    if content.startswith(b"%PDF-"):
+        return pathfile, None
+
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"Path file is not UTF-8 text: {pathfile}. "
+            "Pass the PDF with --input, or provide a UTF-8 path file."
+        ) from exc
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    input_path = lines[0] if lines else None
+    output_path = lines[1] if len(lines) > 1 else None
+    return input_path, output_path
 
 def initialize_ocr_engine():
     """Initializes and returns the RapidOCR engine."""
@@ -18,13 +42,13 @@ def initialize_ocr_engine():
 
 def process_pdf(engine, file_path, output_path, dpi=288):
     """Processes a PDF file, performs OCR, and saves with embedded text."""
-    doc = fitz.open(file_path)
+    doc = pymupdf.open(file_path)
     
     print(f"\n--- OCR Results for {os.path.basename(file_path)} (DPI: {dpi}) ---")
     for page_num in range(len(doc)):
         page = doc.load_page(page_num)
         
-        matrix = fitz.Matrix(dpi / 72, dpi / 72)
+        matrix = pymupdf.Matrix(dpi / 72, dpi / 72)
         inv_matrix = ~matrix
         pix = page.get_pixmap(dpi=dpi)
         img_path = f"temp_page_{page_num}.png"
@@ -44,7 +68,7 @@ def process_pdf(engine, file_path, output_path, dpi=288):
 
                         pdf_box = []
                         for point in img_box:
-                            pdf_point = fitz.Point(point) * inv_matrix
+                            pdf_point = pymupdf.Point(point) * inv_matrix
                             pdf_box.append((pdf_point.x, pdf_point.y))
 
                         print(f"  Text: {text}")
@@ -53,13 +77,13 @@ def process_pdf(engine, file_path, output_path, dpi=288):
                         print(f"  Score: {score:.4f}")
 
                         # Manually calculate fontsize based on box height
-                        rect = fitz.Rect(pdf_box[0], pdf_box[2])
+                        rect = pymupdf.Rect(pdf_box[0], pdf_box[2])
                         font_size = round(rect.height * 0.8) # Use 80% of box height, should be fine with insert_text
                         if font_size < 4: font_size = 4 # Set a minimum font size
 
                         # --- Manual Justification Logic ---
                         # Calculate the original width of the text
-                        original_width = fitz.get_text_length(text, fontname="china-ss", fontsize=font_size)
+                        original_width = pymupdf.get_text_length(text, fontname="china-ss", fontsize=font_size)
                         
                         # Target width is the width of the bounding box
                         target_width = rect.width
@@ -67,7 +91,7 @@ def process_pdf(engine, file_path, output_path, dpi=288):
                         # Avoid division by zero and only scale if text is smaller than the box
                         if original_width > 0 and target_width > original_width:
                             # Create a scaling matrix to stretch the text horizontally
-                            scale_matrix = fitz.Matrix(target_width / original_width, 1)
+                            scale_matrix = pymupdf.Matrix(target_width / original_width, 1)
                             # Use insert_text with morphing to stretch the text
                             page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3, morph=(rect.bl, scale_matrix))
                         else:
@@ -86,8 +110,8 @@ def process_image(engine, file_path, output_path):
     """Convert an image to PDF and embed the OCR text as an invisible layer."""
     result = engine(file_path)
 
-    image = fitz.Pixmap(file_path)
-    doc = fitz.open()
+    image = pymupdf.Pixmap(file_path)
+    doc = pymupdf.open()
     page = doc.new_page(width=image.width, height=image.height)
     page.insert_image(page.rect, filename=file_path)
 
@@ -103,7 +127,7 @@ def process_image(engine, file_path, output_path):
 
             # The page uses the image's pixel dimensions, so OCR coordinates
             # can be used directly for the text layer.
-            rect = fitz.Rect(
+            rect = pymupdf.Rect(
                 min(point[0] for point in box),
                 min(point[1] for point in box),
                 max(point[0] for point in box),
@@ -151,12 +175,14 @@ def main():
         if not os.path.exists(args.pathfile):
             print(f"Error: Path file not found at {args.pathfile}")
             sys.exit(1)
-        with open(args.pathfile, 'r', encoding='utf-8') as f:
-            lines = f.read().strip().splitlines()
-            if len(lines) >= 1:
-                input_path = lines[0]
-            if len(lines) >= 2:
-                output_path = lines[1]
+        try:
+            pathfile_input, pathfile_output = read_pathfile(args.pathfile)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if pathfile_input:
+            input_path = pathfile_input
+        if pathfile_output:
+            output_path = pathfile_output
     
     if not input_path:
         print("Error: Input path is required. Use --input or --pathfile.")
