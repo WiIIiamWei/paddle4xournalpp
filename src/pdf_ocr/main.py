@@ -4,17 +4,95 @@ import argparse
 import fitz  # PyMuPDF
 from rapidocr import RapidOCR, EngineType
 
-def initialize_ocr_engine():
-    """Initializes and returns the RapidOCR engine."""
-    # config_path = "D:/UserData/Desktop/notes-tools/paddle/source/config.yaml"
-    return RapidOCR(params={
+def _cuda_ep_listed():
+    """True when onnxruntime-gpu is installed and advertises the CUDA EP."""
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return False
+    return "CUDAExecutionProvider" in ort.get_available_providers()
+
+
+def _cuda_problem():
+    """Return the first library that fails to load, or None when CUDA is usable."""
+    import ctypes
+    import os
+
+    import onnxruntime as ort
+
+    # 让 pip 安装的 nvidia-* 包或系统路径中的 CUDA/cuDNN 进入当前进程。
+    ort.preload_dlls()
+    # CUDA EP 出现在 get_available_providers() 里并不代表库能加载：缺 cuDNN 时
+    # onnxruntime 会静默退回 CPU EP。逐个探测它依赖的库。
+    for path in ort._get_nvidia_dll_paths(os.name == "nt", True, True):
+        try:
+            ctypes.CDLL(path[-1])
+        except OSError:
+            return path[-1]
+    return None
+
+
+def _engine_uses_cuda(engine):
+    """Trigger model loading and read the providers the session really got."""
+    det = engine.text_det
+    if det is None:  # rapidocr >= 3.10 惰性建 session
+        det = engine._load_det_model()
+    return "CUDAExecutionProvider" in det.session.session.get_providers()
+
+
+def _build_engine(use_cuda):
+    params = {
         "Global.use_det": True,
         "Global.use_cls": False,
         "Global.use_rec": True,
-        "Det.engine_type": EngineType.OPENVINO,
-        "Rec.engine_type": EngineType.OPENVINO,
-        # "EngineConfig.paddle.use_cuda": True,  # 使用PaddlePaddle GPU版推理
-    })
+    }
+    if use_cuda:
+        params["EngineConfig.onnxruntime.use_cuda"] = True
+        engine_type = EngineType.ONNXRUNTIME
+    else:
+        engine_type = EngineType.OPENVINO
+    # RapidOCR 无条件构造 Det/Cls/Rec 三个 session，三者都要指定后端。
+    for task in ("Det", "Cls", "Rec"):
+        params[f"{task}.engine_type"] = engine_type
+    return RapidOCR(params=params)
+
+
+def initialize_ocr_engine(device="auto"):
+    """Pick the OCR backend. Never silently downgrades an installed CUDA setup to CPU."""
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError(f"Unknown device {device!r}; expected auto, cpu or cuda")
+
+    if device == "cpu":
+        print("OCR backend: OpenVINO CPU")
+        return _build_engine(False)
+
+    if not _cuda_ep_listed():
+        if device == "cuda":
+            raise RuntimeError(
+                "CUDA requested but onnxruntime-gpu is not installed. "
+                "Use: uv sync --extra cuda (system CUDA 13 + cuDNN 9) "
+                "or uv sync --extra cuda-bundled (bundled NVIDIA runtime)."
+            )
+        print("OCR backend: OpenVINO CPU")
+        return _build_engine(False)
+
+    missing = _cuda_problem()
+    if missing is not None:
+        raise RuntimeError(
+            f"onnxruntime-gpu is installed but {missing} cannot be loaded, so inference would "
+            "run on the CPU. Install CUDA 13.x + cuDNN 9, use the cuda-bundled extra, "
+            "or pass --device cpu to run OpenVINO explicitly."
+        )
+
+    engine = _build_engine(True)
+    if not _engine_uses_cuda(engine):
+        raise RuntimeError(
+            "onnxruntime accepted the CUDA provider list but the session runs on the CPU. "
+            "Check the CUDA/cuDNN installation, or pass --device cpu to run OpenVINO explicitly."
+        )
+
+    print("OCR backend: onnxruntime CUDA")
+    return engine
 
 def process_pdf(engine, file_path, output_path, dpi=288):
     """Processes a PDF file, performs OCR, and saves with embedded text."""
@@ -140,6 +218,8 @@ def main():
     parser.add_argument('-i', '--input', dest='input_path', type=str, help='Path to the input PDF or image file.')
     parser.add_argument('-o', '--output', dest='output_path', type=str, help='Path to the output PDF file.')
     parser.add_argument('--dpi', type=int, default=288, help='DPI for rendering PDF pages. Default is 288.')
+    parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',
+                        help='OCR backend: auto picks CUDA when onnxruntime-gpu is usable, else OpenVINO CPU.')
 
     args = parser.parse_args()
 
@@ -167,7 +247,7 @@ def main():
         print(f"Error: Input file not found at {input_path}")
         sys.exit(1)
 
-    engine = initialize_ocr_engine()
+    engine = initialize_ocr_engine(args.device)
     
     file_ext = os.path.splitext(input_path)[-1].lower()
     if not output_path:

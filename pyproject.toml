@@ -6,10 +6,17 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "openvino>=2026.0.0",
-    "pymupdf>=1.27.1",
+# pymupdf 2.x 依赖 onnxruntime（CPU 版），会与 onnxruntime-gpu 的文件冲突。
+    "pymupdf>=1.27.1,<2",
     "rapidocr>=3.7.0",
-    "rapidocr-onnxruntime>=1.4.4",
 ]
+
+[project.optional-dependencies]
+# 使用系统已装的 CUDA 13.x + cuDNN 9：uv sync --extra cuda
+cuda = ["onnxruntime-gpu>=1.20"]
+# 让 pip 附带 NVIDIA 运行时库（无需系统 CUDA，体积数 GB）：
+# uv sync --extra cuda-bundled
+cuda-bundled = ["onnxruntime-gpu[cuda,cudnn]>=1.20"]
 
 [project.scripts]
 pdf-ocr = "pdf_ocr.main:main"
