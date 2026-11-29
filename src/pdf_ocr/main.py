@@ -136,6 +136,29 @@ def suppress_duplicate_boxes(items):
             kept.append((text, score, box))
     return kept
 
+def insert_text_layer(page, text, rect):
+    """Insert invisible text fitted to ``rect`` so selection matches the image.
+
+    OCR boxes hug the visible glyphs; scaling the text to the full box width
+    (up or down) keeps the selectable run coextensive with the rendered text.
+    The baseline sits slightly above the box bottom, where OCR boxes reserve
+    space for descenders.
+    """
+    font_size = max(round(rect.height * 0.8), 4)
+    natural_width = pymupdf.get_text_length(text, fontname="china-ss", fontsize=font_size)
+    if natural_width <= 0 or rect.width <= 0:
+        return
+    baseline = pymupdf.Point(rect.x0, rect.y1 - 0.2 * font_size)
+    stretch = pymupdf.Matrix(rect.width / natural_width, 1)
+    page.insert_text(
+        baseline,
+        text,
+        fontname="china-ss",
+        fontsize=font_size,
+        render_mode=3,
+        morph=(baseline, stretch),
+    )
+
 def pixmap_array(pix):
     """Zero-copy grayscale view of a pixmap's samples."""
     return np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
@@ -176,27 +199,7 @@ def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX
                 print(f"  PDF Box: {pdf_box}")
                 print(f"  Score: {score:.4f}")
 
-                # Manually calculate fontsize based on box height
-                rect = pymupdf.Rect(pdf_box[0], pdf_box[2])
-                font_size = round(rect.height * 0.8) # Use 80% of box height, should be fine with insert_text
-                if font_size < 4: font_size = 4 # Set a minimum font size
-
-                # --- Manual Justification Logic ---
-                # Calculate the original width of the text
-                original_width = pymupdf.get_text_length(text, fontname="china-ss", fontsize=font_size)
-
-                # Target width is the width of the bounding box
-                target_width = rect.width
-
-                # Avoid division by zero and only scale if text is smaller than the box
-                if original_width > 0 and target_width > original_width:
-                    # Create a scaling matrix to stretch the text horizontally
-                    scale_matrix = pymupdf.Matrix(target_width / original_width, 1)
-                    # Use insert_text with morphing to stretch the text
-                    page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3, morph=(rect.bl, scale_matrix))
-                else:
-                    # If text is already wider, or something is wrong, insert normally without stretching
-                    page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3)
+                insert_text_layer(page, text, pymupdf.Rect(pdf_box[0], pdf_box[2]))
 
         print(f"\nSaving output to {output_path}...")
         doc.save(output_path, garbage=4, deflate=True)
@@ -229,14 +232,7 @@ def process_image(engine, file_path, output_path, max_side_px=DEFAULT_MAX_SIDE_P
             box[:, 0].max(),
             box[:, 1].max(),
         )
-        font_size = max(round(rect.height * 0.8), 4)
-        page.insert_text(
-            rect.bl,
-            text,
-            fontname="china-ss",
-            fontsize=font_size,
-            render_mode=3,
-        )
+        insert_text_layer(page, text, rect)
 
     print(f"\nSaving output to {output_path}...")
     doc.save(output_path, garbage=4, deflate=True)
