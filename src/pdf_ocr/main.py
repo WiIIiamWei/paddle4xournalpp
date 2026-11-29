@@ -51,56 +51,51 @@ def process_pdf(engine, file_path, output_path, dpi=288):
         matrix = pymupdf.Matrix(dpi / 72, dpi / 72)
         inv_matrix = ~matrix
         pix = page.get_pixmap(dpi=dpi)
-        img_path = f"temp_page_{page_num}.png"
-        pix.save(img_path)
 
-        try:
-            result = engine(img_path)
-            if result:
-                # result.vis(f"vis_result_page_{page_num}.jpg")
-                
-                print(f"\nPage {page_num + 1}:")
-                if result.txts:
-                    for i in range(len(result.txts)):
-                        text = result.txts[i]
-                        score = result.scores[i]
-                        img_box = result.boxes[i]
+        result = engine(pix.tobytes("png"))
+        if result:
+            # result.vis(f"vis_result_page_{page_num}.jpg")
+            
+            print(f"\nPage {page_num + 1}:")
+            if result.txts:
+                for i in range(len(result.txts)):
+                    text = result.txts[i]
+                    score = result.scores[i]
+                    img_box = result.boxes[i]
 
-                        pdf_box = []
-                        for point in img_box:
-                            pdf_point = pymupdf.Point(point) * inv_matrix
-                            pdf_box.append((pdf_point.x, pdf_point.y))
+                    pdf_box = []
+                    for point in img_box:
+                        pdf_point = pymupdf.Point(point) * inv_matrix
+                        pdf_box.append((pdf_point.x, pdf_point.y))
 
-                        print(f"  Text: {text}")
-                        print(f"  Image Box: {img_box.tolist()}")
-                        print(f"  PDF Box: {pdf_box}")
-                        print(f"  Score: {score:.4f}")
+                    print(f"  Text: {text}")
+                    print(f"  Image Box: {img_box.tolist()}")
+                    print(f"  PDF Box: {pdf_box}")
+                    print(f"  Score: {score:.4f}")
 
-                        # Manually calculate fontsize based on box height
-                        rect = pymupdf.Rect(pdf_box[0], pdf_box[2])
-                        font_size = round(rect.height * 0.8) # Use 80% of box height, should be fine with insert_text
-                        if font_size < 4: font_size = 4 # Set a minimum font size
+                    # Manually calculate fontsize based on box height
+                    rect = pymupdf.Rect(pdf_box[0], pdf_box[2])
+                    font_size = round(rect.height * 0.8) # Use 80% of box height, should be fine with insert_text
+                    if font_size < 4: font_size = 4 # Set a minimum font size
 
-                        # --- Manual Justification Logic ---
-                        # Calculate the original width of the text
-                        original_width = pymupdf.get_text_length(text, fontname="china-ss", fontsize=font_size)
-                        
-                        # Target width is the width of the bounding box
-                        target_width = rect.width
+                    # --- Manual Justification Logic ---
+                    # Calculate the original width of the text
+                    original_width = pymupdf.get_text_length(text, fontname="china-ss", fontsize=font_size)
+                    
+                    # Target width is the width of the bounding box
+                    target_width = rect.width
 
-                        # Avoid division by zero and only scale if text is smaller than the box
-                        if original_width > 0 and target_width > original_width:
-                            # Create a scaling matrix to stretch the text horizontally
-                            scale_matrix = pymupdf.Matrix(target_width / original_width, 1)
-                            # Use insert_text with morphing to stretch the text
-                            page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3, morph=(rect.bl, scale_matrix))
-                        else:
-                            # If text is already wider, or something is wrong, insert normally without stretching
-                            page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3)
-                else:
-                    print("  No text recognized on this page.")
-        finally:
-            os.remove(img_path)
+                    # Avoid division by zero and only scale if text is smaller than the box
+                    if original_width > 0 and target_width > original_width:
+                        # Create a scaling matrix to stretch the text horizontally
+                        scale_matrix = pymupdf.Matrix(target_width / original_width, 1)
+                        # Use insert_text with morphing to stretch the text
+                        page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3, morph=(rect.bl, scale_matrix))
+                    else:
+                        # If text is already wider, or something is wrong, insert normally without stretching
+                        page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3)
+            else:
+                print("  No text recognized on this page.")
             
     print(f"\nSaving output to {output_path}...")
     doc.save(output_path, garbage=4, deflate=True)
