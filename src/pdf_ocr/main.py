@@ -2,7 +2,7 @@ import sys
 import os
 import argparse
 import pymupdf
-from rapidocr import RapidOCR, EngineType
+from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
 
 
 def read_pathfile(pathfile):
@@ -37,6 +37,10 @@ def initialize_ocr_engine():
         "Global.use_rec": True,
         "Det.engine_type": EngineType.OPENVINO,
         "Rec.engine_type": EngineType.OPENVINO,
+        "Det.ocr_version": OCRVersion.PPOCRV6,
+        "Rec.ocr_version": OCRVersion.PPOCRV6,
+        "Det.model_type": ModelType.SMALL,
+        "Rec.model_type": ModelType.SMALL,
         # "EngineConfig.paddle.use_cuda": True,  # 使用PaddlePaddle GPU版推理
     })
 
