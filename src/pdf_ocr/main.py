@@ -1,8 +1,13 @@
 import sys
 import os
 import argparse
+import numpy as np
 import pymupdf
 from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
+
+# RapidOCR downscales any input whose longest side exceeds this anyway
+# (Global.max_side_len), so rendering beyond it only wastes memory and time.
+DEFAULT_MAX_SIDE_PX = 2000
 
 
 def read_pathfile(pathfile):
@@ -44,67 +49,89 @@ def initialize_ocr_engine():
         # "EngineConfig.paddle.use_cuda": True,  # 使用PaddlePaddle GPU版推理
     })
 
-def process_pdf(engine, file_path, output_path, dpi=288):
+def render_page(page, dpi, max_side_px):
+    """Render a page to a grayscale pixmap and the matrix mapping it back.
+
+    The resolution is capped so the longest side stays at ``max_side_px``
+    pixels, which keeps memory constant regardless of page geometry. The
+    caller must keep the returned pixmap alive while reading its samples.
+    """
+    scale = dpi / 72
+    longest = max(page.rect.width, page.rect.height) * scale
+    if max_side_px and longest > max_side_px:
+        scale *= max_side_px / longest
+
+    matrix = pymupdf.Matrix(scale, scale)
+    # get_pixmap applies the page rotation, while insert_text works in the
+    # page's unrotated coordinates, hence the derotation step.
+    inv_matrix = ~matrix * page.derotation_matrix
+
+    pix = page.get_pixmap(matrix=matrix, colorspace=pymupdf.csGRAY, alpha=False)
+    return pix, inv_matrix
+
+
+def pixmap_array(pix):
+    """Zero-copy grayscale view of a pixmap's samples."""
+    return np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
+
+
+def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX):
     """Processes a PDF file, performs OCR, and saves with embedded text."""
-    doc = pymupdf.open(file_path)
-    
-    print(f"\n--- OCR Results for {os.path.basename(file_path)} (DPI: {dpi}) ---")
-    for page_num in range(len(doc)):
-        page = doc.load_page(page_num)
-        
-        matrix = pymupdf.Matrix(dpi / 72, dpi / 72)
-        inv_matrix = ~matrix
-        pix = page.get_pixmap(dpi=dpi)
+    with pymupdf.open(file_path) as doc:
+        print(f"\n--- OCR Results for {os.path.basename(file_path)} (DPI: {dpi}) ---")
+        for page_num in range(len(doc)):
+            page = doc.load_page(page_num)
+            pix, inv_matrix = render_page(page, dpi, max_side_px)
 
-        result = engine(pix.tobytes("png"))
-        if result:
-            # result.vis(f"vis_result_page_{page_num}.jpg")
-            
-            print(f"\nPage {page_num + 1}:")
-            if result.txts:
-                for i in range(len(result.txts)):
-                    text = result.txts[i]
-                    score = result.scores[i]
-                    img_box = result.boxes[i]
+            result = engine(pixmap_array(pix))
+            if result:
+                # result.vis(f"vis_result_page_{page_num}.jpg")
 
-                    pdf_box = []
-                    for point in img_box:
-                        pdf_point = pymupdf.Point(point) * inv_matrix
-                        pdf_box.append((pdf_point.x, pdf_point.y))
+                print(f"\nPage {page_num + 1}:")
+                if result.txts:
+                    for i in range(len(result.txts)):
+                        text = result.txts[i]
+                        score = result.scores[i]
+                        img_box = result.boxes[i]
 
-                    print(f"  Text: {text}")
-                    print(f"  Image Box: {img_box.tolist()}")
-                    print(f"  PDF Box: {pdf_box}")
-                    print(f"  Score: {score:.4f}")
+                        pdf_box = []
+                        for point in img_box:
+                            pdf_point = pymupdf.Point(point) * inv_matrix
+                            pdf_box.append((pdf_point.x, pdf_point.y))
 
-                    # Manually calculate fontsize based on box height
-                    rect = pymupdf.Rect(pdf_box[0], pdf_box[2])
-                    font_size = round(rect.height * 0.8) # Use 80% of box height, should be fine with insert_text
-                    if font_size < 4: font_size = 4 # Set a minimum font size
+                        print(f"  Text: {text}")
+                        print(f"  Image Box: {img_box.tolist()}")
+                        print(f"  PDF Box: {pdf_box}")
+                        print(f"  Score: {score:.4f}")
 
-                    # --- Manual Justification Logic ---
-                    # Calculate the original width of the text
-                    original_width = pymupdf.get_text_length(text, fontname="china-ss", fontsize=font_size)
-                    
-                    # Target width is the width of the bounding box
-                    target_width = rect.width
+                        # Manually calculate fontsize based on box height
+                        rect = pymupdf.Rect(pdf_box[0], pdf_box[2])
+                        font_size = round(rect.height * 0.8) # Use 80% of box height, should be fine with insert_text
+                        if font_size < 4: font_size = 4 # Set a minimum font size
 
-                    # Avoid division by zero and only scale if text is smaller than the box
-                    if original_width > 0 and target_width > original_width:
-                        # Create a scaling matrix to stretch the text horizontally
-                        scale_matrix = pymupdf.Matrix(target_width / original_width, 1)
-                        # Use insert_text with morphing to stretch the text
-                        page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3, morph=(rect.bl, scale_matrix))
-                    else:
-                        # If text is already wider, or something is wrong, insert normally without stretching
-                        page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3)
-            else:
-                print("  No text recognized on this page.")
-            
-    print(f"\nSaving output to {output_path}...")
-    doc.save(output_path, garbage=4, deflate=True)
-    doc.close()
-    print("Output PDF saved successfully.")            
+                        # --- Manual Justification Logic ---
+                        # Calculate the original width of the text
+                        original_width = pymupdf.get_text_length(text, fontname="china-ss", fontsize=font_size)
+
+                        # Target width is the width of the bounding box
+                        target_width = rect.width
+
+                        # Avoid division by zero and only scale if text is smaller than the box
+                        if original_width > 0 and target_width > original_width:
+                            # Create a scaling matrix to stretch the text horizontally
+                            scale_matrix = pymupdf.Matrix(target_width / original_width, 1)
+                            # Use insert_text with morphing to stretch the text
+                            page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3, morph=(rect.bl, scale_matrix))
+                        else:
+                            # If text is already wider, or something is wrong, insert normally without stretching
+                            page.insert_text(rect.bl, text, fontname="china-ss", fontsize=font_size, render_mode=3)
+                else:
+                    print("  No text recognized on this page.")
+
+        print(f"\nSaving output to {output_path}...")
+        doc.save(output_path, garbage=4, deflate=True)
+    print("Output PDF saved successfully.")
+
 def process_image(engine, file_path, output_path):
     """Convert an image to PDF and embed the OCR text as an invisible layer."""
     result = engine(file_path)
@@ -146,7 +173,6 @@ def process_image(engine, file_path, output_path):
     print(f"\nSaving output to {output_path}...")
     doc.save(output_path, garbage=4, deflate=True)
     doc.close()
-    image = None
     print("Output PDF saved successfully.")
 
 
@@ -158,11 +184,17 @@ def default_output_path(input_path):
 def main():
     """Main function to handle command-line arguments and orchestrate OCR processing."""
     parser = argparse.ArgumentParser(description="Process PDF or image files with OCR and embed text into the PDF.")
-    
+
     parser.add_argument('--pathfile', type=str, help='Path to a UTF-8 encoded file containing input and output paths on separate lines.')
     parser.add_argument('-i', '--input', dest='input_path', type=str, help='Path to the input PDF or image file.')
     parser.add_argument('-o', '--output', dest='output_path', type=str, help='Path to the output PDF file.')
     parser.add_argument('--dpi', type=int, default=288, help='DPI for rendering PDF pages. Default is 288.')
+    parser.add_argument(
+        '--max-page-px',
+        type=int,
+        default=DEFAULT_MAX_SIDE_PX,
+        help='Cap the longest rendered page side in pixels to bound memory. Default is 2000, 0 disables the cap.',
+    )
 
     args = parser.parse_args()
 
@@ -182,25 +214,28 @@ def main():
             input_path = pathfile_input
         if pathfile_output:
             output_path = pathfile_output
-    
+
     if not input_path:
         print("Error: Input path is required. Use --input or --pathfile.")
         parser.print_help()
         sys.exit(1)
-        
+
     if not os.path.exists(input_path):
         print(f"Error: Input file not found at {input_path}")
         sys.exit(1)
 
-    engine = initialize_ocr_engine()
-    
     file_ext = os.path.splitext(input_path)[-1].lower()
     if not output_path:
         output_path = default_output_path(input_path)
         print(f"No output path specified. Using {output_path}")
 
+    if os.path.abspath(output_path) == os.path.abspath(input_path):
+        parser.error("Output path must differ from the input path.")
+
+    engine = initialize_ocr_engine()
+
     if file_ext == '.pdf':
-        process_pdf(engine, input_path, output_path, dpi)
+        process_pdf(engine, input_path, output_path, dpi, args.max_page_px)
     else:
         process_image(engine, input_path, output_path)
 
