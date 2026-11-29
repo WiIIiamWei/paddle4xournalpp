@@ -1,17 +1,24 @@
 import sys
 import os
+import gc
 import math
+import ctypes
 import argparse
 import numpy as np
 import pymupdf
 from PIL import Image
 from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
 
-# RapidOCR downscales any input whose longest side exceeds this anyway
-# (Global.max_side_len), so each OCR tile is kept at or below it.
+# Longest rendered side of one OCR tile; pages bigger than this are split.
 DEFAULT_MAX_SIDE_PX = 2000
+# RapidOCR's detector was trained around this size and downscales larger
+# inputs itself, so processing tiles beyond it only costs memory and time.
+OCR_MAX_SIDE_PX = 960
 # Pixels shared by neighbouring tiles so lines on a seam stay intact.
 TILE_OVERLAP_PX = 128
+# OpenVINO keeps growing its arenas while it runs; rebuild the engine once
+# the process crosses this many MiB, which keeps long documents bounded.
+MEMORY_LIMIT_MB = 1024
 
 
 def read_pathfile(pathfile):
@@ -44,6 +51,7 @@ def initialize_ocr_engine():
         "Global.use_det": True,
         "Global.use_cls": False,
         "Global.use_rec": True,
+        "Global.max_side_len": OCR_MAX_SIDE_PX,
         "Det.engine_type": EngineType.OPENVINO,
         "Rec.engine_type": EngineType.OPENVINO,
         "Det.ocr_version": OCRVersion.PPOCRV6,
@@ -97,18 +105,48 @@ def image_tiles(gray, max_side):
         for x0, x1, core_x0, core_x1 in axis_tiles(width, max_side):
             yield np.ascontiguousarray(gray[y0:y1, x0:x1]), (x0, y0), (core_x0, core_y0, core_x1, core_y1)
 
+try:
+    _malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+except (OSError, AttributeError):
+    _malloc_trim = None
+
+
+def release_memory():
+    """Return freed heap pages to the OS; a no-op where unsupported."""
+    gc.collect()
+    if _malloc_trim:
+        _malloc_trim(0)
+
+
+def current_rss_mb():
+    """Resident set size in MiB, or 0 when /proc is unavailable."""
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 0
+
+
 def ocr_tiles(engine, tiles):
     """Run OCR over tiles, yielding (text, score, box) in global pixels."""
     for img, (offset_x, offset_y), core in tiles:
         result = engine(img)
-        if not result or not result.txts:
-            continue
-        for text, score, box in zip(result.txts, result.scores, result.boxes):
-            box = np.asarray(box, dtype=float) + (offset_x, offset_y)
-            center_x = box[:, 0].mean()
-            center_y = box[:, 1].mean()
-            if core[0] <= center_x < core[2] and core[1] <= center_y < core[3]:
-                yield text, float(score), box
+        found = []
+        if result and result.txts:
+            for text, score, box in zip(result.txts, result.scores, result.boxes):
+                box = np.asarray(box, dtype=float) + (offset_x, offset_y)
+                center_x = box[:, 0].mean()
+                center_y = box[:, 1].mean()
+                if core[0] <= center_x < core[2] and core[1] <= center_y < core[3]:
+                    found.append((text, float(score), box))
+        # Drop the engine's output (crops, arrays) before reclaiming pages.
+        result = None
+        del img
+        release_memory()
+        yield from found
 
 def suppress_duplicate_boxes(items):
     """Drop boxes that overlap a longer detection from a neighbouring tile.
