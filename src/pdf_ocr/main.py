@@ -163,12 +163,17 @@ def pixmap_array(pix):
     """Zero-copy grayscale view of a pixmap's samples."""
     return np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
 
-def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX):
+def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX, force_ocr=False):
     """Processes a PDF file, performs OCR, and saves with embedded text."""
     with pymupdf.open(file_path) as doc:
         print(f"\n--- OCR Results for {os.path.basename(file_path)} (DPI: {dpi}) ---")
+        skipped = 0
         for page_num in range(len(doc)):
             page = doc.load_page(page_num)
+            if not force_ocr and page.get_text().strip():
+                print(f"\nPage {page_num + 1}: already has selectable text, skipped.")
+                skipped += 1
+                continue
             view = page.rect
             scale = dpi / 72
             width = max(1, round(view.width * scale))
@@ -201,6 +206,8 @@ def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX
 
                 insert_text_layer(page, text, pymupdf.Rect(pdf_box[0], pdf_box[2]))
 
+        if skipped:
+            print(f"\nSkipped {skipped} page(s) that already contain selectable text (use --force-ocr to OCR them anyway).")
         print(f"\nSaving output to {output_path}...")
         doc.save(output_path, garbage=4, deflate=True)
     print("Output PDF saved successfully.")
@@ -259,6 +266,11 @@ def main():
         default=DEFAULT_MAX_SIDE_PX,
         help='Longest side of one OCR tile; larger pages/images are split into tiles. Default is 2000, 0 disables tiling.',
     )
+    parser.add_argument(
+        '--force-ocr',
+        action='store_true',
+        help='OCR pages that already contain selectable text, which adds a second text layer.',
+    )
 
     args = parser.parse_args()
 
@@ -299,7 +311,7 @@ def main():
     engine = initialize_ocr_engine()
 
     if file_ext == '.pdf':
-        process_pdf(engine, input_path, output_path, dpi, args.max_page_px)
+        process_pdf(engine, input_path, output_path, dpi, args.max_page_px, args.force_ocr)
     else:
         process_image(engine, input_path, output_path, args.max_page_px)
 
