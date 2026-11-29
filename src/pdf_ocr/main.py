@@ -201,8 +201,9 @@ def pixmap_array(pix):
     """Zero-copy grayscale view of a pixmap's samples."""
     return np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
 
-def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX, force_ocr=False):
+def process_pdf(file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX, force_ocr=False):
     """Processes a PDF file, performs OCR, and saves with embedded text."""
+    engine = None
     with pymupdf.open(file_path) as doc:
         print(f"\n--- OCR Results for {os.path.basename(file_path)} (DPI: {dpi}) ---")
         skipped = 0
@@ -212,6 +213,8 @@ def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX
                 print(f"\nPage {page_num + 1}: already has selectable text, skipped.")
                 skipped += 1
                 continue
+            if engine is None:
+                engine = initialize_ocr_engine()
             view = page.rect
             scale = dpi / 72
             width = max(1, round(view.width * scale))
@@ -226,6 +229,10 @@ def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX
             )
 
             boxes = suppress_duplicate_boxes(ocr_tiles(engine, pdf_tiles(page, scale, width, height, max_side)))
+            if current_rss_mb() > MEMORY_LIMIT_MB:
+                del engine
+                release_memory()
+                engine = initialize_ocr_engine()
             print(f"\nPage {page_num + 1}:")
             if not boxes:
                 print("  No text recognized on this page.")
@@ -249,7 +256,7 @@ def process_pdf(engine, file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX
         print(f"\nSaving output to {output_path}...")
         doc.save(output_path, garbage=4, deflate=True)
     print("Output PDF saved successfully.")
-def process_image(engine, file_path, output_path, max_side_px=DEFAULT_MAX_SIDE_PX):
+def process_image(file_path, output_path, max_side_px=DEFAULT_MAX_SIDE_PX):
     """Convert an image to PDF and embed the OCR text as an invisible layer."""
     image = pymupdf.Pixmap(file_path)
     gray = np.array(Image.open(file_path).convert("L"))
@@ -261,7 +268,15 @@ def process_image(engine, file_path, output_path, max_side_px=DEFAULT_MAX_SIDE_P
     page.insert_image(page.rect, filename=file_path)
 
     print(f"\n--- OCR Results for {os.path.basename(file_path)} ---")
-    boxes = suppress_duplicate_boxes(ocr_tiles(engine, image_tiles(gray, max_side)))
+    engine = initialize_ocr_engine()
+    boxes = []
+    for tile in image_tiles(gray, max_side):
+        boxes.extend(ocr_tiles(engine, [tile]))
+        if current_rss_mb() > MEMORY_LIMIT_MB:
+            del engine
+            release_memory()
+            engine = initialize_ocr_engine()
+    boxes = suppress_duplicate_boxes(boxes)
     if not boxes:
         print("No text recognized.")
     for text, score, box in boxes:
@@ -346,12 +361,10 @@ def main():
     if os.path.abspath(output_path) == os.path.abspath(input_path):
         parser.error("Output path must differ from the input path.")
 
-    engine = initialize_ocr_engine()
-
     if file_ext == '.pdf':
-        process_pdf(engine, input_path, output_path, dpi, args.max_page_px, args.force_ocr)
+        process_pdf(input_path, output_path, dpi, args.max_page_px, args.force_ocr)
     else:
-        process_image(engine, input_path, output_path, args.max_page_px)
+        process_image(input_path, output_path, args.max_page_px)
 
 if __name__ == "__main__":
     main()
