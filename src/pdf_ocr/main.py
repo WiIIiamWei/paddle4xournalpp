@@ -20,6 +20,38 @@ TILE_OVERLAP_PX = 128
 # the process crosses this many MiB, which keeps long documents bounded.
 MEMORY_LIMIT_MB = 1024
 
+def _cuda_ep_listed():
+    """True when onnxruntime-gpu is installed and advertises the CUDA EP."""
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return False
+    return "CUDAExecutionProvider" in ort.get_available_providers()
+
+
+def _cuda_problem():
+    """Return the first library that fails to load, or None when CUDA is usable."""
+    import onnxruntime as ort
+
+    # 让 pip 安装的 nvidia-* 包或系统路径中的 CUDA/cuDNN 进入当前进程。
+    ort.preload_dlls()
+    # CUDA EP 出现在 get_available_providers() 里并不代表库能加载：缺 cuDNN 时
+    # onnxruntime 会静默退回 CPU EP。逐个探测它依赖的库。
+    for path in ort._get_nvidia_dll_paths(os.name == "nt", True, True):
+        try:
+            ctypes.CDLL(path[-1])
+        except OSError:
+            return path[-1]
+    return None
+
+
+def _engine_uses_cuda(engine):
+    """Trigger model loading and read the providers the session really got."""
+    det = engine.text_det
+    if det is None:  # rapidocr >= 3.10 惰性建 session
+        det = engine._load_det_model()
+    return "CUDAExecutionProvider" in det.session.session.get_providers()
+
 
 def read_pathfile(pathfile):
     """Read an input/output path list, while accepting legacy direct-file usage."""
@@ -44,22 +76,65 @@ def read_pathfile(pathfile):
     output_path = lines[1] if len(lines) > 1 else None
     return input_path, output_path
 
-def initialize_ocr_engine():
-    """Initializes and returns the RapidOCR engine."""
-    # config_path = "D:/UserData/Desktop/notes-tools/paddle/source/config.yaml"
-    return RapidOCR(params={
+
+def _build_engine(use_cuda):
+    params = {
         "Global.use_det": True,
         "Global.use_cls": False,
         "Global.use_rec": True,
         "Global.max_side_len": OCR_MAX_SIDE_PX,
-        "Det.engine_type": EngineType.OPENVINO,
-        "Rec.engine_type": EngineType.OPENVINO,
         "Det.ocr_version": OCRVersion.PPOCRV6,
         "Rec.ocr_version": OCRVersion.PPOCRV6,
         "Det.model_type": ModelType.SMALL,
         "Rec.model_type": ModelType.SMALL,
-        # "EngineConfig.paddle.use_cuda": True,  # 使用PaddlePaddle GPU版推理
-    })
+    }
+    if use_cuda:
+        params["EngineConfig.onnxruntime.use_cuda"] = True
+        engine_type = EngineType.ONNXRUNTIME
+    else:
+        engine_type = EngineType.OPENVINO
+    # RapidOCR 无条件构造 Det/Cls/Rec 三个 session，三者都要指定后端。
+    for task in ("Det", "Cls", "Rec"):
+        params[f"{task}.engine_type"] = engine_type
+    return RapidOCR(params=params)
+
+
+def initialize_ocr_engine(device="auto"):
+    """Pick the OCR backend. Never silently downgrades an installed CUDA setup to CPU."""
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError(f"Unknown device {device!r}; expected auto, cpu or cuda")
+
+    if device == "cpu":
+        print("OCR backend: OpenVINO CPU")
+        return _build_engine(False)
+
+    if not _cuda_ep_listed():
+        if device == "cuda":
+            raise RuntimeError(
+                "CUDA requested but onnxruntime-gpu is not installed. "
+                "Use: uv sync --extra cuda (system CUDA 13 + cuDNN 9) "
+                "or uv sync --extra cuda-bundled (bundled NVIDIA runtime)."
+            )
+        print("OCR backend: OpenVINO CPU")
+        return _build_engine(False)
+
+    missing = _cuda_problem()
+    if missing is not None:
+        raise RuntimeError(
+            f"onnxruntime-gpu is installed but {missing} cannot be loaded, so inference would "
+            "run on the CPU. Install CUDA 13.x + cuDNN 9, use the cuda-bundled extra, "
+            "or pass --device cpu to run OpenVINO explicitly."
+        )
+
+    engine = _build_engine(True)
+    if not _engine_uses_cuda(engine):
+        raise RuntimeError(
+            "onnxruntime accepted the CUDA provider list but the session runs on the CPU. "
+            "Check the CUDA/cuDNN installation, or pass --device cpu to run OpenVINO explicitly."
+        )
+
+    print("OCR backend: onnxruntime CUDA")
+    return engine
 
 def axis_tiles(length, max_side):
     """Split an axis into tiles of at most ``max_side`` pixels.
@@ -201,7 +276,7 @@ def pixmap_array(pix):
     """Zero-copy grayscale view of a pixmap's samples."""
     return np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
 
-def process_pdf(file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX, force_ocr=False):
+def process_pdf(file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX, force_ocr=False, device="auto"):
     """Processes a PDF file, performs OCR, and saves with embedded text."""
     engine = None
     with pymupdf.open(file_path) as doc:
@@ -214,7 +289,7 @@ def process_pdf(file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX
                 skipped += 1
                 continue
             if engine is None:
-                engine = initialize_ocr_engine()
+                engine = initialize_ocr_engine(device)
             view = page.rect
             scale = dpi / 72
             width = max(1, round(view.width * scale))
@@ -232,7 +307,7 @@ def process_pdf(file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX
             if current_rss_mb() > MEMORY_LIMIT_MB:
                 del engine
                 release_memory()
-                engine = initialize_ocr_engine()
+                engine = initialize_ocr_engine(device)
             print(f"\nPage {page_num + 1}:")
             if not boxes:
                 print("  No text recognized on this page.")
@@ -256,7 +331,7 @@ def process_pdf(file_path, output_path, dpi=288, max_side_px=DEFAULT_MAX_SIDE_PX
         print(f"\nSaving output to {output_path}...")
         doc.save(output_path, garbage=4, deflate=True)
     print("Output PDF saved successfully.")
-def process_image(file_path, output_path, max_side_px=DEFAULT_MAX_SIDE_PX):
+def process_image(file_path, output_path, max_side_px=DEFAULT_MAX_SIDE_PX, device="auto"):
     """Convert an image to PDF and embed the OCR text as an invisible layer."""
     image = pymupdf.Pixmap(file_path)
     gray = np.array(Image.open(file_path).convert("L"))
@@ -268,14 +343,14 @@ def process_image(file_path, output_path, max_side_px=DEFAULT_MAX_SIDE_PX):
     page.insert_image(page.rect, filename=file_path)
 
     print(f"\n--- OCR Results for {os.path.basename(file_path)} ---")
-    engine = initialize_ocr_engine()
+    engine = initialize_ocr_engine(device)
     boxes = []
     for tile in image_tiles(gray, max_side):
         boxes.extend(ocr_tiles(engine, [tile]))
         if current_rss_mb() > MEMORY_LIMIT_MB:
             del engine
             release_memory()
-            engine = initialize_ocr_engine()
+            engine = initialize_ocr_engine(device)
     boxes = suppress_duplicate_boxes(boxes)
     if not boxes:
         print("No text recognized.")
@@ -324,6 +399,8 @@ def main():
         action='store_true',
         help='OCR pages that already contain selectable text, which adds a second text layer.',
     )
+    parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',
+                        help='OCR backend: auto picks CUDA when onnxruntime-gpu is usable, else OpenVINO CPU.')
 
     args = parser.parse_args()
 
@@ -362,9 +439,9 @@ def main():
         parser.error("Output path must differ from the input path.")
 
     if file_ext == '.pdf':
-        process_pdf(input_path, output_path, dpi, args.max_page_px, args.force_ocr)
+        process_pdf(input_path, output_path, dpi, args.max_page_px, args.force_ocr, args.device)
     else:
-        process_image(input_path, output_path, args.max_page_px)
+        process_image(input_path, output_path, args.max_page_px, args.device)
 
 if __name__ == "__main__":
     main()
