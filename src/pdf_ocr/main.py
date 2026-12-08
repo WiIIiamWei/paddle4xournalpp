@@ -257,6 +257,14 @@ def insert_text_layer(page, text, rect):
     The baseline sits slightly above the box bottom, where OCR boxes reserve
     space for descenders.
     """
+    # OCR boxes can be wound either way, and Rect(p0, p2) does not swap inverted
+    # endpoints by itself: a reversed pair yields a zero-area rect and insert_text
+    # silently drops the run. Normalize before using it.
+    x0, x1 = sorted((rect.x0, rect.x1))
+    y0, y1 = sorted((rect.y0, rect.y1))
+    if x1 <= x0 or y1 <= y0:
+        return
+    rect = pymupdf.Rect(x0, y0, x1, y1)
     font_size = max(round(rect.height * 0.8), 4)
     natural_width = pymupdf.get_text_length(text, fontname="china-ss", fontsize=font_size)
     if natural_width <= 0 or rect.width <= 0:
